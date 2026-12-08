@@ -28,6 +28,7 @@ jobs:
           targets: aarch64-apple-darwin
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
+      - run: node scripts/test-personal-diagnostics.mjs
       - run: pnpm tauri build --config src-tauri/tauri.macos.conf.json --target aarch64-apple-darwin --bundles app,dmg
       - name: Verify independent arm64 bundle and DMG
         run: |
@@ -49,5 +50,5 @@ jobs:
         with:
           name: HGhub-Personal-arm64-candidate
           path: artifacts/*
-          retention-days: 7
+          retention-days: 30
           if-no-files-found: error

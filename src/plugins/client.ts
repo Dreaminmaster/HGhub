@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { probeMediaCapabilities } from "./mediaCapabilities";
+import { recordFault, requestPhase } from "./personalDiagnostics";
 import type { PlaybackInfo, PlaybackServer, PluginFailure, PluginMeta, Codec, MediaFormat } from "./protocol";
 
 export interface InstalledPlugin {
@@ -56,6 +57,7 @@ export async function pluginCommand<T>(action: string, params: Record<string, un
     return result;
   }
   catch (error) {
+    recordFault(requestPhase(action, params.method), error);
     const failure = error as (Partial<PluginFailure> & { pluginId?: string }) | null;
     if (typeof params.id === "string" && (failure?.code === "AUTH_REQUIRED" || failure?.code === "AUTH_EXPIRED")) {
       for (const listener of authListeners) listener({ id: failure.pluginId || params.id, code: failure.code, message: pluginError(error), silent: options.notifyAuth === false });
