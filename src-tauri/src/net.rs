@@ -813,6 +813,8 @@ pub async fn probe_content(origin: &str) -> Value {
         Err(_) => json!({"ok":false,"ms":ms,"error_kind":"timeout"}),
     };
     diagnostic["response"] = response_meta.into_inner().unwrap_or(Value::Null);
+    #[cfg(target_os="ios")]
+    record_route_health(origin,&diagnostic);
     diagnostic
 }
 
@@ -1083,6 +1085,26 @@ fn may_recover_with_backup(
         && (temporary_route_error(error) || incompatible_feed)
 }
 
+#[cfg(target_os="ios")]
+static ROUTE_COOLDOWN: Lazy<Mutex<HashMap<String,Instant>>> = Lazy::new(||Mutex::new(HashMap::new()));
+
+#[cfg(target_os="ios")]
+fn record_route_health(origin:&str,result:&Value){
+    if !trusted_auth_origin(origin){return;}
+    if let Ok(mut map)=ROUTE_COOLDOWN.lock(){
+        if result["ok"]==true{map.remove(origin);return;}
+        let status=result.get("status").and_then(Value::as_u64).filter(|v|*v<=599).map(|v|v as u16);
+        if let Some(delay)=crate::ios_stability::cooldown_for_status(status,false,false){map.insert(origin.into(),Instant::now()+delay);}
+    }
+}
+#[cfg(target_os="ios")]
+fn backup_allowed_now(origin:&str)->bool{
+    ROUTE_COOLDOWN.lock().map(|mut m|{
+        m.retain(|_,until|*until>Instant::now());
+        !m.contains_key(origin)
+    }).unwrap_or(false)
+}
+
 /// 默认自动恢复：匿名读取或只读的播放地址查询失败时，尝试另一条内置固定线路。
 /// 不更改用户选择的线路或本地登录会话，不携带账号、Bearer token 或写入请求。
 pub async fn edge(
@@ -1093,20 +1115,35 @@ pub async fn edge(
     token: Option<&str>,
 ) -> Result<Value, String> {
     let first = edge_once(origin, method, path, body.clone(), token, true, None).await;
+    #[cfg(target_os="ios")]
+    let first = match first {
+        Err(e) if crate::ios_stability::can_retry_read(method,body.is_some(),token.is_some(),&e) => {
+            refresh_client();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            edge_once(origin,method,path,body.clone(),token,true,None).await
+        }
+        other=>other,
+    };
     match first {
         Err(first_error) if may_recover_with_backup(origin, method, path, body.is_some(), token.is_some(), &first_error) => {
             let backup = automatic_backup(origin).expect("经过备用线路白名单验证");
+            #[cfg(target_os="ios")]
+            if !backup_allowed_now(backup){return Err(first_error);}
             crate::playback_log::record("api.trusted_fallback", json!({
                 "operation": edge_operation(path), "from": origin, "to": backup,
             }));
             match edge_once(backup, method, path, body, None, true, None).await {
                 Ok(value) => {
+                    #[cfg(target_os="ios")]
+                    record_route_health(backup,&json!({"ok":true}));
                     crate::playback_log::record("api.trusted_fallback_success", json!({
                         "operation": edge_operation(path), "source": backup,
                     }));
                     Ok(value)
                 }
                 Err(backup_error) => {
+                    #[cfg(target_os="ios")]
+                    record_route_health(backup,&json!({"ok":false,"status":http_error_status(&backup_error)}));
                     crate::playback_log::record("api.trusted_fallback_failed", json!({
                         "operation": edge_operation(path),
                         "primary_status": http_error_status(&first_error),

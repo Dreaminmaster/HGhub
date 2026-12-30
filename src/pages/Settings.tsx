@@ -122,6 +122,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
     try {
       const info = await api.checkUpdate();
       if (info.has_update) setUpdate(info);
+      else if (info.available === false) toast("未找到已验证的 iOS 安装包", "info");
       else toast(`已是最新版本 v${info.current}`, "ok");
     } catch (e) {
       toast((e as Error).message || "检查更新失败", "info");
@@ -270,7 +271,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                 仅处理 DNS 问题；如果视频源或 IP 连接本身被限制，仍需要其他可信网络通道。
               </div>
               <div className="mt-2 rounded-(--r-sm) bg-s3/60 px-3 py-2 text-[10.5px] text-on/80 leading-relaxed">
-                自动恢复已启用：匿名读取及无凭据播放地址查询发生网络或临时网关故障时，尝试另一条可信固定线路。macOS「跟随系统」会自动识别已启用的 HTTP(S) 代理，无需填写端口。
+                {platform === "ios" ? "匿名读取在临时断线时会尝试恢复；失败的备用线路会暂缓重试。不会自动重放登录、写入或带凭据的请求。" : "自动恢复已启用：匿名读取及无凭据播放地址查询发生网络或临时网关故障时，尝试另一条可信固定线路。macOS「跟随系统」会自动识别已启用的 HTTP(S) 代理，无需填写端口。"}
                 如果两条线路都受限，仍需要系统网络服务或手动代理。
               </div>
               <div className="grid grid-cols-3 gap-1.5 mt-3">
@@ -527,6 +528,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
           <div className="text-[15px] font-bold text-on">发现新版本</div>
           <p className="text-[11.5px] text-mut mt-1.5">
             v{update?.current} → <b className="text-on">v{update?.latest}</b>
+            {update?.prerelease ? " · iOS 测试版" : ""}
             {update?.published_at ? ` · ${update.published_at.slice(0, 10)}` : ""}
           </p>
           {!!update?.notes && (
@@ -536,12 +538,12 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
             <button onClick={() => setUpdate(null)} className="flex-1 h-9 rounded-(--r-ctl) bg-s3 text-[12.5px] text-on/80 pressable">稍后</button>
             <button onClick={() => {
               if (!update) return;
-              api.openUrl(update.url).catch(() => {
-                navigator.clipboard?.writeText(update.url).then(() => toast("下载地址已复制", "ok")).catch(() => {});
+              api.openUrl(update.download_url || update.url).catch(() => {
+                navigator.clipboard?.writeText(update.download_url || update.url).then(() => toast("下载地址已复制", "ok")).catch(() => {});
               });
             }} className="flex-1 h-9 rounded-(--r-ctl) bg-primary text-[12.5px] font-semibold text-on-primary pressable">前往下载</button>
           </div>
-          <div className="text-[10px] text-dim mt-2.5 break-all">{update?.url}</div>
+          <div className="text-[10px] text-dim mt-2.5 break-all">{update?.download_url || update?.url}</div>
         </div>
       </Modal>
     </div>

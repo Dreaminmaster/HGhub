@@ -34,8 +34,8 @@ type Slot = tokio::sync::Mutex<Option<Session>>;
 static SESSIONS: Lazy<HashMap<(&'static str,&'static str),Slot>> = Lazy::new(|| {
     ORIGINS.into_iter().flat_map(|o|SCOPES.into_iter().map(move |s|((o,s),Slot::new(None)))).collect()
 });
-type RoutesCache = Mutex<HashMap<&'static str,(Instant,Value)>>;
-static ROUTES: Lazy<RoutesCache> = Lazy::new(||Mutex::new(HashMap::new()));
+type RoutesCache = HashMap<&'static str,tokio::sync::Mutex<Option<(Instant,Value)>>>;
+static ROUTES: Lazy<RoutesCache> = Lazy::new(||ORIGINS.into_iter().map(|o|(o,tokio::sync::Mutex::new(None))).collect());
 
 fn now()->i64 {SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs() as i64).unwrap_or(0)}
 fn b64u(bytes:&[u8])->String {B64U.encode(bytes)}
@@ -111,9 +111,9 @@ fn choose_scope(table:&Value,method:&str,path:&str)->Option<&'static str>{
         rows.iter().filter_map(Value::as_str).any(|r|matches_route(r,method,path))))
 }
 async fn routes(origin:&'static str,meta:&Mutex<Value>)->Result<Value,String>{
-    if let Ok(map)=ROUTES.lock(){
-        if let Some((at,v))=map.get(origin){if at.elapsed()<Duration::from_secs(300){return Ok(v.clone());}}
-    }
+    let mut slot=ROUTES.get(origin).ok_or("未验证的线路")?.lock().await;
+    if let Some((at,v))=slot.as_ref(){if at.elapsed()<Duration::from_secs(300){return Ok(v.clone());}}
+
     let (target,client)=crate::net::client_for(&format!("{origin}/")).await?;
     if target.origin().ascii_serialization()!=origin{return Err("跨域路由读取已拒绝".into());}
     let resp=client.get(target).send().await.map_err(|e|crate::net::err_text(&e))?;
@@ -125,7 +125,7 @@ async fn routes(origin:&'static str,meta:&Mutex<Value>)->Result<Value,String>{
     let bytes=read_bounded(resp,MAX_HTML).await?;
     let html=std::str::from_utf8(&bytes).map_err(|_|"站点路由配置格式无效")?;
     let table=parse_routes(html).ok_or("站点未发布新版 API 路由")?;
-    if let Ok(mut map)=ROUTES.lock(){map.insert(origin,(Instant::now(),table.clone()));}
+    *slot=Some((Instant::now(),table.clone()));
     Ok(table)
 }
 fn string_field(v:&Value,key:&str)->Result<String,String>{

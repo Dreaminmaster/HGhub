@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, describeNetworkDiagnostic, hostOf, isMobile, type LineItem, type LineProbe, type LineState } from "../api";
+import { api, describeNetworkDiagnostic, hostOf, isMobile, platform, type LineItem, type LineProbe, type LineState } from "../api";
 import { useStore } from "../store";
 import { Modal, Sheet } from "./ui";
 import { ICheck, IClose, IRefresh, ISettings } from "../icons";
@@ -11,14 +11,16 @@ function Row({ item, current, probe, busy, disabled, onPick, onProbe }: {
   item: LineItem; current: boolean; probe?: LineProbe; busy: boolean; disabled: boolean;
   onPick: (url: string) => void; onProbe: (url: string) => void;
 }) {
+  const unavailable = platform === "ios" && probe?.api?.ok === false && !current;
   return (
     <div className={`flex items-center gap-2 px-3.5 py-2.5 ${current ? "bg-s3/70" : ""}`}>
-      <button onClick={() => onPick(item.url)} disabled={disabled} className="flex-1 min-w-0 text-left pressable disabled:opacity-60">
+      <button onClick={() => onPick(item.url)} disabled={disabled || unavailable} className="flex-1 min-w-0 text-left pressable disabled:opacity-60">
         <div className="flex items-center gap-1.5 text-[12.5px] text-on">
           <span className="truncate">{item.name || item.host || hostOf(item.url)}</span>
           {current && <ICheck size={13} className="text-mint shrink-0" />}
         </div>
         <div className="text-[10.5px] text-mut truncate mt-0.5">{item.url}</div>
+        {unavailable && <div className="text-[10px] text-danger mt-0.5">当前不可切换，重新检测后可恢复</div>}
       </button>
       <span
         title={probe ? ["网页：" + (probe.status ? "HTTP " + probe.status : "未响应"), probe.api ? "内容接口：" + (probe.api.ok ? "正常" : probe.api.status ? "HTTP " + probe.api.status : "检测失败") : "内容接口未检测"].join("；") : ""}
@@ -85,7 +87,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   useEffect(() => {
     if (!open) return;
     readState();
-    if (mirrors === null) void readMirrors();
+    if (platform !== "ios" && mirrors === null) void readMirrors();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -149,7 +151,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         </div>
         <div className="flex items-center gap-2 px-1 mt-1 mb-1.5">
           <span className="text-[10.5px] font-semibold text-dim tracking-wide">固定线路</span>
-          <span className="text-[10px] text-dim">需代理 / 非大陆网络</span>
+          <span className="text-[10px] text-dim">{platform === "ios" ? "新版接口验证" : "固定来源"}</span>
           <button onClick={() => probe(fixed, "fixed")} disabled={busyAll || !fixed.length}
             className="ml-auto text-[10.5px] text-primary pressable disabled:opacity-50">
             {probing === "fixed" ? "检测中…" : "全部检测"}
@@ -163,6 +165,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
           {!fixed.length && <div className="px-3.5 py-3 text-[11px] text-mut">读取中…</div>}
         </div>
 
+        {platform !== "ios" && <>
         <div className="flex items-center gap-2 px-1 mt-4 mb-1.5">
           <span className="text-[10.5px] font-semibold text-dim tracking-wide">镜像线路</span>
           <span className="text-[10px] text-dim">一般可直连 · 仅游客浏览</span>
@@ -196,8 +199,15 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
           </div>
         )}
 
+        </>}
+        {platform === "ios" && (
+          <div className="rounded-(--r-md) bg-s2 px-3.5 py-3 mt-3">
+            <div className="text-[12px] font-semibold text-on">线路保护</div>
+            <div className="text-[10.5px] text-mut mt-1 leading-relaxed">只保留确认支持新版协议的固定来源。备用线路不可用不会影响正常主线路；未验证的镜像不参与切换或自动恢复。切换前会匿名检测内容接口，失败时保留原线路和登录。</div>
+          </div>
+        )}
         <div className="text-[10px] text-dim leading-relaxed px-1 mt-4">
-          固定线路和当前选中线路检测内容接口；其他线路只检测网页。检测不会自动更改线路或账号。
+          {platform === "ios" ? "网页可达不等于内容接口可用。检测不会自动更改线路或账号。" : "固定线路和当前选中线路检测内容接口；其他线路只检测网页。检测不会自动更改线路或账号。"}
         </div>
       </div>
     </div>

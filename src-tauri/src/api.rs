@@ -81,7 +81,20 @@ pub async fn line_state() -> Result<Value, String> {
 /// 手动切换线路：立即生效并落盘（下次启动沿用）。
 #[tauri::command]
 pub async fn line_set(state: State<'_, Api>, url: String) -> Result<String, String> {
+    #[cfg(target_os = "ios")]
+    let _guard = {
+        static SWITCH: once_cell::sync::Lazy<tokio::sync::Mutex<()>> = once_cell::sync::Lazy::new(||tokio::sync::Mutex::new(()));
+        SWITCH.lock().await
+    };
     let previous = base();
+    #[cfg(target_os = "ios")]
+    {
+        let candidate=crate::net::normalize_base(&url).ok_or("线路无效")?;
+        if candidate==previous{return Ok(previous);}
+        if !crate::net::trusted_auth_origin(&candidate){return Err("该线路未获新版接口验证，未修改当前线路或登录".into());}
+        let result=crate::net::probe_content(&candidate).await;
+        if result["ok"]!=true{return Err("目标线路内容接口不可用，已保留原线路及登录状态".into());}
+    }
     let next = crate::net::set_base(&url)?;
     if previous != next {
         state.session.clear();
@@ -92,15 +105,22 @@ pub async fn line_set(state: State<'_, Api>, url: String) -> Result<String, Stri
 /// 从地址发布页抓镜像线路（只在用户点开「线路」时调用）。
 #[tauri::command]
 pub async fn line_mirrors() -> Result<Value, String> {
+    #[cfg(target_os="ios")]
+    {return Ok(json!({"source":"fixed_verified_only","items":[]}));}
+    #[cfg(not(target_os="ios"))]
+    {
     // 用户手动点「刷新 / 打开线路」时重新读一次系统代理：代理软件开关过之后旧客户端会卡死
     crate::net::refresh_client();
     crate::lines::mirrors().await
+    }
 }
 
 /// 可达性探测：只报结果，不做自动检查 / 自动切换。
 #[tauri::command]
 pub async fn line_probe(urls: Vec<String>) -> Result<Value, String> {
     crate::net::refresh_client();
+    #[cfg(target_os="ios")]
+    let urls=urls.into_iter().filter(|u|crate::net::trusted_auth_origin(u)).take(2).collect();
     Ok(crate::lines::probe(urls).await)
 }
 
@@ -132,6 +152,17 @@ fn is_newer(latest: &str, current: &str) -> bool {
 /// 对比 GitHub Release 的 tag 与当前版本（未认证 60 次/小时/IP，够用）。
 #[tauri::command]
 pub async fn check_update() -> Result<Value, String> {
+    #[cfg(target_os="ios")]
+    {
+        let current=env!("CARGO_PKG_VERSION");
+        let url=format!("https://api.github.com/repos/{REPO}/releases?per_page=50");
+        let response=crate::net::get(&url,std::time::Duration::from_secs(12),Some("application/vnd.github+json"),None).await?;
+        if !response.status().is_success(){return Err(format!("GitHub 返回 HTTP {}",response.status()));}
+        let releases:Value=response.json().await.map_err(|_|"GitHub 版本列表格式无效")?;
+        return Ok(crate::ios_stability::choose_update(&releases,current));
+    }
+    #[cfg(not(target_os="ios"))]
+    {
     let current = env!("CARGO_PKG_VERSION").to_string();
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let resp = crate::net::get(
@@ -177,6 +208,7 @@ pub async fn check_update() -> Result<Value, String> {
         "published_at": v.get("published_at").and_then(|x| x.as_str()).unwrap_or(""),
         "notes": notes.chars().take(800).collect::<String>(),
     }))
+    }
 }
 
 /// 用系统默认浏览器打开链接（只允许 http/https）。
