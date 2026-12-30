@@ -273,13 +273,153 @@ fn macos_system_proxy() -> Option<String> {
     None
 }
 
-/// macOS 自动复用已启用的系统 HTTP/HTTPS 代理；不猜测未知本地端口。
-fn effective_proxy(config: &ProxySettings) -> Option<String> {
+/// iOS does not use macOS scutil and reqwest only discovers environment proxies
+/// on this platform. Ask CFNetwork for the system's fixed proxy for each origin.
+/// Never execute PAC scripts, read proxy credentials, or change device settings.
+#[cfg(target_os = "ios")]
+mod ios_system_proxy {
+    use super::validate_proxy;
+    use std::ffi::{c_char, c_void, CStr};
+    type CF = *const c_void;
+    const UTF8: u32 = 0x08000100;
+    const SINT32: isize = 3;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(value: CF);
+        fn CFGetTypeID(value: CF) -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFArrayGetCount(array: CF) -> isize;
+        fn CFArrayGetValueAtIndex(array: CF, index: isize) -> CF;
+        fn CFDictionaryGetValue(dict: CF, key: CF) -> CF;
+        fn CFStringGetCString(value: CF, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+        fn CFNumberGetValue(value: CF, kind: isize, out: *mut c_void) -> u8;
+        fn CFURLCreateWithBytes(allocator: CF, bytes: *const u8, length: isize, encoding: u32, base: CF) -> CF;
+        fn CFEqual(a: CF, b: CF) -> u8;
+    }
+
+    #[link(name = "CFNetwork", kind = "framework")]
+    extern "C" {
+        fn CFNetworkCopySystemProxySettings() -> CF;
+        fn CFNetworkCopyProxiesForURL(url: CF, settings: CF) -> CF;
+        static kCFProxyTypeKey: CF;
+        static kCFProxyTypeNone: CF;
+        static kCFProxyTypeHTTP: CF;
+        static kCFProxyTypeHTTPS: CF;
+        static kCFProxyHostNameKey: CF;
+        static kCFProxyPortNumberKey: CF;
+        static kCFProxyUsernameKey: CF;
+        static kCFProxyPasswordKey: CF;
+    }
+
+    struct Owned(CF);
+    impl Owned {
+        fn new(ptr: CF) -> Option<Self> {
+            if ptr.is_null() { None } else { Some(Self(ptr)) }
+        }
+    }
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    // All get-rule values are borrowed from the owned array/dictionary.
+    // Only copy-rule references are released, via Owned.
+    pub fn fixed_for(target: &url::Url) -> Result<Option<String>, String> {
+        let unavailable = || "无法读取 iOS 系统代理设置；请检查网络方式".to_string();
+        let unsupported = || "iOS 系统代理为动态配置、SOCKS 或需认证类型；请使用明确支持的网络方式".to_string();
+        // The selected fixed proxy depends on the origin, not private query data.
+        let origin = target.origin().ascii_serialization();
+        unsafe {
+            let settings = Owned::new(CFNetworkCopySystemProxySettings()).ok_or_else(unavailable)?;
+            if CFGetTypeID(settings.0) != CFDictionaryGetTypeID() {
+                return Err(unavailable());
+            }
+            let url = Owned::new(CFURLCreateWithBytes(
+                std::ptr::null(), origin.as_ptr(), origin.len() as isize, UTF8, std::ptr::null(),
+            )).ok_or_else(unavailable)?;
+            let proxies = Owned::new(CFNetworkCopyProxiesForURL(url.0, settings.0)).ok_or_else(unavailable)?;
+            if CFGetTypeID(proxies.0) != CFArrayGetTypeID() || CFArrayGetCount(proxies.0) < 1 {
+                return Err(unavailable());
+            }
+            // Honor the first system-selected route, including explicit no-proxy.
+            // An unsupported route must not silently send traffic directly.
+            let entry = CFArrayGetValueAtIndex(proxies.0, 0);
+            if entry.is_null() || CFGetTypeID(entry) != CFDictionaryGetTypeID() {
+                return Err(unavailable());
+            }
+            let kind = CFDictionaryGetValue(entry, kCFProxyTypeKey);
+            if kind.is_null() || CFGetTypeID(kind) != CFStringGetTypeID() {
+                return Err(unavailable());
+            }
+            if CFEqual(kind, kCFProxyTypeNone) != 0 {
+                return Ok(None);
+            }
+            if CFEqual(kind, kCFProxyTypeHTTP) == 0 && CFEqual(kind, kCFProxyTypeHTTPS) == 0 {
+                return Err(unsupported());
+            }
+            if !CFDictionaryGetValue(entry, kCFProxyUsernameKey).is_null()
+                || !CFDictionaryGetValue(entry, kCFProxyPasswordKey).is_null() {
+                return Err(unsupported());
+            }
+            let host = CFDictionaryGetValue(entry, kCFProxyHostNameKey);
+            let port = CFDictionaryGetValue(entry, kCFProxyPortNumberKey);
+            if host.is_null() || port.is_null()
+                || CFGetTypeID(host) != CFStringGetTypeID() || CFGetTypeID(port) != CFNumberGetTypeID() {
+                return Err(unavailable());
+            }
+            let mut buffer = [0 as c_char; 1024];
+            let mut value: i32 = 0;
+            if CFStringGetCString(host, buffer.as_mut_ptr(), buffer.len() as isize, UTF8) == 0
+                || CFNumberGetValue(port, SINT32, (&mut value as *mut i32).cast()) == 0
+                || !(1..=65535).contains(&value) {
+                return Err(unavailable());
+            }
+            let host = CStr::from_ptr(buffer.as_ptr()).to_str().map_err(|_| unavailable())?;
+            let address = super::fixed_http_proxy_address(host, value as u16).ok_or_else(unavailable)?;
+            validate_proxy("custom", &address).map(|p| Some(p.url))
+        }
+    }
+}
+
+/// Shared syntax check for system-provided proxy host/port pairs.
+/// Avoid interpreting host text as URL credentials, path or fragment.
+#[cfg(any(target_os = "ios", test))]
+fn fixed_http_proxy_address(host: &str, port: u16) -> Option<String> {
+    if port == 0 || host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let address = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("http://[{host}]:{port}")
+    } else if host.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') {
+        format!("http://{host}:{port}")
+    } else {
+        return None;
+    };
+    validate_proxy("custom", &address).ok().map(|p| p.url)
+}
+
+/// Respect explicitly chosen modes. iOS uses only a user-configured system
+/// proxy; VPN routing is performed by the OS and is not inferred here.
+fn effective_proxy(config: &ProxySettings, target: &url::Url) -> Result<Option<String>, String> {
     match config.mode.as_str() {
-        "direct" => None,
-        "custom" => Some(config.url.clone()),
-        "warp" => crate::warp::proxy_url(),
-        _ => proxy_override().or_else(macos_system_proxy),
+        "direct" => Ok(None),
+        "custom" => Ok(Some(config.url.clone())),
+        "warp" => Ok(crate::warp::proxy_url()),
+        _ => {
+            if let Some(overridden) = proxy_override() {
+                return Ok(Some(overridden));
+            }
+            #[cfg(target_os = "ios")]
+            { return ios_system_proxy::fixed_for(target); }
+            #[cfg(not(target_os = "ios"))]
+            { let _ = target; Ok(macos_system_proxy()) }
+        }
     }
 }
 
@@ -301,7 +441,7 @@ fn build_client(host: &str, addrs: &[SocketAddr], config: &ProxySettings, proxy_
     if !addrs.is_empty() {
         builder = builder.resolve_to_addrs(host, addrs);
     }
-    if config.mode == "direct" {
+    if config.mode == "direct" || (cfg!(target_os = "ios") && proxy_url.is_none()) {
         builder = builder.no_proxy();
     } else if let Some(proxy_url) = proxy_url {
         let proxy = reqwest::Proxy::all(proxy_url)
@@ -463,13 +603,13 @@ async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), Strin
     let host = target.host_str().ok_or("目标缺少主机名")?;
     let port = target.port_or_known_default().ok_or("目标端口无效")?;
     let config = PROXY_SETTINGS.read().map_err(|_| "网络设置锁失败")?.clone();
-    let proxy_url = effective_proxy(&config);
+    let proxy_url = effective_proxy(&config, &target)?;
     // Fail closed if the user explicitly selected the embedded tunnel.
     // Never leak HGhub traffic directly if usque exits or cannot reconnect.
     if config.mode == "warp" && proxy_url.is_none() {
         return Err("内置 WARP 连接未建立；请在设置中重新连接或关闭内置 WARP".into());
     }
-    let key = format!("{strict}:{}:{}:{host}:{port}", config.mode, proxy_url.as_deref().unwrap_or("direct"));
+    let key = format!("{strict}:{}:{}:{}:{host}:{port}", config.mode, target.scheme(), proxy_url.as_deref().unwrap_or("direct"));
     {
         let cache = CLIENTS.lock().map_err(|_| "HTTP 客户端锁失败")?;
         if let Some(http) = cached_client(&cache, &key, Instant::now()) {
@@ -686,6 +826,9 @@ pub async fn diagnose() -> Value {
     } else {
         None
     };
+    let selected_before = url::Url::parse(&cur).ok().and_then(|target| {
+        PROXY_SETTINGS.read().ok().map(|p| effective_proxy(&p, &target))
+    });
     let (dns, http, api_check, backup_check) = tokio::join!(
         async {
             match tokio::time::timeout(
@@ -713,7 +856,10 @@ pub async fn diagnose() -> Value {
             }
         }
     );
-    let settings_changed = cur != base() || mode_before != proxy_state()
+    let selected_after = url::Url::parse(&cur).ok().and_then(|target| {
+        PROXY_SETTINGS.read().ok().map(|p| effective_proxy(&p, &target))
+    });
+    let settings_changed = selected_before != selected_after || cur != base() || mode_before != proxy_state()
         || warp_running.is_some_and(|running| running != crate::warp::proxy_url().is_some());
 
     json!({
@@ -734,11 +880,9 @@ pub async fn diagnose() -> Value {
         "proxy": {
             "mode": mode_before["mode"],
             "warp_running": warp_running,
-            "address": PROXY_SETTINGS.read().ok().and_then(|p| {
-                let selected = effective_proxy(&p);
-                selected.map(|s| redact_proxy(&s))
-            }),
-            "note": "手动代理模式由代理端解析域名，本地 DNS 失败不代表代理失败",
+            "address": selected_before.as_ref().and_then(|r| r.as_ref().ok()).and_then(|p| p.as_ref()).map(|s| redact_proxy(s)),
+            "system_proxy_error": selected_before.as_ref().and_then(|r| r.as_ref().err()),
+            "note": "手动或系统固定代理由代理端解析域名；无地址不代表系统 VPN 未连接，HTTP 503/404 不代表 DNS 故障",
         },
         "dns": dns,
         "http": http,
@@ -1314,6 +1458,16 @@ mod tests {
         }
         assert!(edge_redirect_target(&current, 301, "http://example.com/", true).is_err());
         assert!(edge_redirect_target(&current, 301, "https://127.0.0.1/", true).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_ios_system_proxy_addresses() {
+        assert_eq!(fixed_http_proxy_address("proxy.example", 8080).as_deref(), Some("http://proxy.example:8080"));
+        assert_eq!(fixed_http_proxy_address("::1", 7890).as_deref(), Some("http://[::1]:7890"));
+        for host in ["", "user@proxy.example", "proxy.example/path", "proxy.example#fragment", "hg.localhost", "proxy.example:8080"] {
+            assert!(fixed_http_proxy_address(host, 8080).is_none());
+        }
+        assert!(fixed_http_proxy_address("proxy.example", 0).is_none());
     }
 
     #[test]
