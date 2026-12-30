@@ -335,7 +335,11 @@ mod ios_system_proxy {
         // The selected fixed proxy depends on the origin, not private query data.
         let origin = target.origin().ascii_serialization();
         unsafe {
-            let settings = Owned::new(CFNetworkCopySystemProxySettings()).ok_or_else(unavailable)?;
+            // Apple documents NULL for devices without any proxy settings.
+            // Preserve existing direct/OS-VPN routing in that ordinary case.
+            let Some(settings) = Owned::new(CFNetworkCopySystemProxySettings()) else {
+                return Ok(None);
+            };
             if CFGetTypeID(settings.0) != CFDictionaryGetTypeID() {
                 return Err(unavailable());
             }
