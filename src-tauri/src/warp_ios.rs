@@ -75,7 +75,7 @@ fn start(path: CString, h2: bool) -> Result<Running,String> {
     Ok(Running{port,token:secret,transport:if h2{"HTTP/2-TCP"}else{"MASQUE-QUIC"}})
 }
 
-async fn verify(active: &Running) -> Result<(), String> {
+async fn verify(active: &Running) -> Result<Value, String> {
     let p=reqwest::Proxy::all(format!("http://127.0.0.1:{}",active.port))
         .map_err(|_|"本地代理地址错误")?.basic_auth("hghub",&active.token);
     let c=reqwest::Client::builder().no_proxy().proxy(p).connect_timeout(Duration::from_secs(12))
@@ -84,13 +84,20 @@ async fn verify(active: &Running) -> Result<(), String> {
     let r=c.get("https://www.cloudflare.com/cdn-cgi/trace").send().await.map_err(|_|"无法验证 WARP 出口")?;
     if !r.status().is_success(){return Err("WARP 出口检测失败".into());}
     let body=r.text().await.map_err(|_|"WARP 检测格式错误")?;
-    if body.lines().any(|l|matches!(l.trim(),"warp=on"|"warp=plus")){Ok(())}else{Err("尚未验证到 WARP 出口".into())}
+    if !body.lines().any(|l| matches!(l.trim(), "warp=on" | "warp=plus")) {
+        return Err("尚未验证到 WARP 出口".into());
+    }
+    let colo = body.lines().find_map(|l| l.strip_prefix("colo="))
+        .filter(|v| v.len() == 3 && v.bytes().all(|b| b.is_ascii_uppercase()));
+    let http = body.lines().find_map(|l| l.strip_prefix("http="))
+        .filter(|v| matches!(*v, "http/1.1" | "http/2" | "http/3"));
+    Ok(json!({"ok":true,"transport":active.transport,"colo":colo,"http":http}))
 }
 
 pub async fn check_egress() -> Value {
     let active=RUNNING.lock().ok().and_then(|s|s.clone());
     match active {
-        Some(a) => json!({"ok":verify(&a).await.is_ok()}),
+        Some(a) => verify(&a).await.unwrap_or_else(|_| json!({"ok":false,"transport":a.transport,"error_kind":"egress_not_verified"})),
         None => json!({"ok":false,"error_kind":"not_connected"}),
     }
 }
@@ -119,7 +126,7 @@ pub async fn enable(app: tauri::AppHandle, accept_terms: bool) -> Result<Value,S
         let p=path.clone();
         match tokio::task::spawn_blocking(move||start(p,h2)).await.map_err(|_|"网络核心启动任务失败")? {
             Ok(active)=>match verify(&active).await{
-                Ok(())=>{
+                Ok(_)=>{
                     *RUNNING.lock().map_err(|_|"WARP 状态锁失败")?=Some(active);
                     if let Err(e)=crate::net::proxy_set("warp",""){let _=tokio::task::spawn_blocking(shutdown).await;return Err(e);}
                     return Ok(status(&app));

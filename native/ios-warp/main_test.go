@@ -68,3 +68,34 @@ func TestProxyAuthenticationStripped(t *testing.T) {
 		t.Fatal("proxy authentication leaked")
 	}
 }
+
+func TestDesktopResolverSelection(t *testing.T) {
+	lookedUp := false
+	dialed := ""
+	lookup := func(ctx context.Context, network, host string) ([]net.IP, error) {
+		lookedUp = network == "ip" && host == "example.com"
+		return []net.IP{net.ParseIP("203.0.113.7"), net.ParseIP("2001:db8::2")}, nil
+	}
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		dialed = address
+		return nil, nil
+	}
+	_, err := desktopResolvedDial(lookup, dial)(context.Background(), "tcp", "example.com:443")
+	if err != nil || !lookedUp || dialed != "203.0.113.7:443" {
+		t.Fatalf("desktop resolver mismatch: %v %v %q", err, lookedUp, dialed)
+	}
+}
+func TestDesktopResolverRejectsLocalAddressAndNoDirectFallback(t *testing.T) {
+	called := false
+	dial := func(context.Context, string, string) (net.Conn, error) { called = true; return nil, nil }
+	lookup := func(context.Context, string, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
+	if _, err := desktopResolvedDial(lookup, dial)(context.Background(), "tcp", "example.com:443"); err == nil || called {
+		t.Fatal("unexpected direct/local dial")
+	}
+	missing := func(context.Context, string, string) ([]net.IP, error) { return nil, nil }
+	if _, err := desktopResolvedDial(missing, dial)(context.Background(), "tcp", "example.com:443"); err == nil || called {
+		t.Fatal("unexpected fallback")
+	}
+}

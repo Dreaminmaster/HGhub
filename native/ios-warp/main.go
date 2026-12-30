@@ -188,6 +188,32 @@ func authorized(r *http.Request, expected string) bool {
 	return subtle.ConstantTimeCompare([]byte(r.Header.Get("Proxy-Authorization")), []byte(expected)) == 1
 }
 
+// Match the pinned usque desktop HTTP proxy: resolve inside the tunnel
+// with its explicit resolver and dial the first returned address, rather
+// than using netstack.DialContext's independent implicit resolver/order.
+func desktopResolvedDial(lookup func(context.Context, string, string) ([]net.IP, error), dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, errors.New("invalid destination")
+		}
+		ips, err := lookup(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, errors.New("tunnel DNS resolution failed")
+		}
+		// A selected private/local address must not be sent over a public proxy.
+		addr, ok := netip.AddrFromSlice(ips[0])
+		if !ok {
+			return nil, errors.New("invalid resolved destination")
+		}
+		addr = addr.Unmap()
+		if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
+			return nil, errors.New("non-public resolved destination")
+		}
+		return dial(ctx, network, net.JoinHostPort(ips[0].String(), port))
+	}
+}
+
 func newHandler(t *tunnel, dial func(context.Context, string, string) (net.Conn, error), expected string) http.Handler {
 	forward := &httputil.ReverseProxy{
 		Rewrite: func(p *httputil.ProxyRequest) {
@@ -333,7 +359,8 @@ func hghub_warp_start(path *C.char, h2 C.int, port *C.uint16_t, token *C.char, t
 	expected := "Basic " + base64.StdEncoding.EncodeToString([]byte("hghub:"+secret))
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &tunnel{cancel: cancel, dev: dev, done: make(chan struct{}), conns: make(map[net.Conn]struct{})}
-	dial := network.DialContext
+	resolver := internal.GetProxyResolver(false, false, network, dns, 2*time.Second)
+	dial := desktopResolvedDial(resolver.LookupIP, network.DialContext)
 	t.tr = &http.Transport{Proxy: nil, DialContext: dial, ResponseHeaderTimeout: 20 * time.Second, IdleConnTimeout: 45 * time.Second, MaxIdleConns: 12}
 	t.server = &http.Server{Handler: newHandler(t, dial, expected), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 32768, BaseContext: func(net.Listener) context.Context { return ctx }}
 	current = t
