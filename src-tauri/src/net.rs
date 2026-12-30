@@ -138,7 +138,7 @@ static PROXY_SETTINGS: Lazy<RwLock<ProxySettings>> =
 fn validate_proxy(mode: &str, raw: &str) -> Result<ProxySettings, String> {
     match mode {
         "system" | "direct" => Ok(ProxySettings { mode: mode.into(), url: String::new() }),
-        "warp" if cfg!(target_os = "macos") => Ok(ProxySettings { mode: mode.into(), url: String::new() }),
+        "warp" if cfg!(any(target_os = "macos", target_os = "ios")) => Ok(ProxySettings { mode: mode.into(), url: String::new() }),
         "custom" => {
             if raw.len() > 512 || raw.chars().any(char::is_control) {
                 return Err("代理地址过长或包含控制字符".into());
@@ -450,6 +450,8 @@ fn build_client(host: &str, addrs: &[SocketAddr], config: &ProxySettings, proxy_
     } else if let Some(proxy_url) = proxy_url {
         let proxy = reqwest::Proxy::all(proxy_url)
             .map_err(|_| "代理地址无效（详细信息已隐藏）")?;
+        #[cfg(target_os = "ios")]
+        let proxy = if config.mode == "warp" { crate::warp::authenticate_proxy(proxy)? } else { proxy };
         builder = builder.proxy(proxy);
     }
     builder
@@ -833,7 +835,7 @@ pub async fn diagnose() -> Value {
     let selected_before = url::Url::parse(&cur).ok().and_then(|target| {
         PROXY_SETTINGS.read().ok().map(|p| effective_proxy(&p, &target))
     });
-    let (dns, http, api_check, backup_check) = tokio::join!(
+    let (dns, http, api_check, backup_check, warp_egress) = tokio::join!(
         async {
             match tokio::time::timeout(
                 Duration::from_secs(4),
@@ -858,6 +860,13 @@ pub async fn diagnose() -> Value {
             } else {
                 Value::Null
             }
+        },
+        async {
+            #[cfg(target_os = "ios")]
+            if mode_before["mode"] == "warp" {
+                return crate::warp::check_egress().await;
+            }
+            Value::Null
         }
     );
     let selected_after = url::Url::parse(&cur).ok().and_then(|target| {
@@ -884,6 +893,7 @@ pub async fn diagnose() -> Value {
         "proxy": {
             "mode": mode_before["mode"],
             "warp_running": warp_running,
+            "warp_egress": warp_egress,
             "address": selected_before.as_ref().and_then(|r| r.as_ref().ok()).and_then(|p| p.as_ref()).map(|s| redact_proxy(s)),
             "system_proxy_error": selected_before.as_ref().and_then(|r| r.as_ref().err()),
             "note": "手动或系统固定代理由代理端解析域名；无地址不代表系统 VPN 未连接，HTTP 503/404 不代表 DNS 故障",

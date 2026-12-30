@@ -48,7 +48,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   }, []);
 
   useEffect(() => {
-    if (platform !== "macos") return;
+    if (platform !== "macos" && platform !== "ios") return;
     let active = true;
     const refresh = () => {
       void api.warpStatus().then(status => {
@@ -198,7 +198,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
           </Section>
 
           <Section title="网络">
-            {platform === "macos" && (
+            {(platform === "macos" || platform === "ios") && (
               <div className="px-3.5 pt-3 pb-3 border-b border-s3">
                 <div className="flex items-center gap-2">
                   <span className="w-8 h-8 flex items-center justify-center rounded-full bg-s3 text-primary">
@@ -219,7 +219,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                 </div>
                 <p className="text-[10.5px] text-mut leading-relaxed mt-2">
                   内置开源 usque；不需要另装软件、购买服务器或填写代理端口。只转发 HGhub 内的 HTTP(S) 请求，
-                  不修改 Mac 的全局网络设置。启用后首次注册设备，并在每次连接时检查真实 WARP 出口。
+                  不修改设备的全局网络设置。启用后首次注册设备，并在每次连接时检查真实 WARP 出口。
                 </p>
                 <div className="flex gap-2 mt-3">
                   {warp?.active || warp?.running ? (
@@ -250,7 +250,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
                 </div>
                 {warp?.available === false && (
                   <p role="status" className="text-[10.5px] text-danger mt-2">
-                    安装包缺少内置组件，请使用官方仓库发布的 macOS 完整安装包。
+                    安装包缺少内置组件，请使用官方仓库发布的对应平台完整安装包。
                   </p>
                 )}
                 {warpMessage && <p role="status" className="text-[10.5px] text-mut mt-2 break-words">{warpMessage}</p>}

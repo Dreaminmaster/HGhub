@@ -5,6 +5,10 @@
 
 use serde_json::{json, Value};
 
+#[cfg(target_os = "ios")]
+#[path = "warp_ios.rs"]
+mod ios;
+
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
@@ -264,13 +268,17 @@ mod native {
 pub fn proxy_url() -> Option<String> {
     #[cfg(target_os = "macos")]
     { return native::proxy_url(); }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    { return ios::proxy_url(); }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     { None }
 }
 
 pub fn shutdown() {
     #[cfg(target_os = "macos")]
     native::shutdown();
+    #[cfg(target_os = "ios")]
+    ios::shutdown();
 }
 
 pub fn restore(app: tauri::AppHandle) {
@@ -281,6 +289,13 @@ pub fn restore(app: tauri::AppHandle) {
         });
         return;
     }
+    #[cfg(target_os = "ios")]
+    if crate::net::proxy_state()["mode"] == "warp" {
+        tauri::async_runtime::spawn(async move {
+            let _ = ios::enable(app, false).await;
+        });
+        return;
+    }
     let _ = app;
 }
 
@@ -288,7 +303,9 @@ pub fn restore(app: tauri::AppHandle) {
 pub async fn warp_status(app: tauri::AppHandle) -> Result<Value, String> {
     #[cfg(target_os = "macos")]
     { return Ok(native::status(&app)); }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    { return Ok(ios::status(&app)); }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     { let _ = app; Ok(json!({"available":false,"registered":false,"running":false,"active":false})) }
 }
 
@@ -296,7 +313,9 @@ pub async fn warp_status(app: tauri::AppHandle) -> Result<Value, String> {
 pub async fn warp_enable(app: tauri::AppHandle, accept_terms: bool) -> Result<Value, String> {
     #[cfg(target_os = "macos")]
     { return native::enable(app, accept_terms).await; }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    { return ios::enable(app, accept_terms).await; }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     { let _ = (app, accept_terms); Err("内置 WARP 目前仅支持 macOS 桌面版".into()) }
 }
 
@@ -304,6 +323,16 @@ pub async fn warp_enable(app: tauri::AppHandle, accept_terms: bool) -> Result<Va
 pub async fn warp_disable(app: tauri::AppHandle) -> Result<Value, String> {
     #[cfg(target_os = "macos")]
     { return native::disable(app).await; }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    { return ios::disable(app).await; }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     { let _ = app; Err("内置 WARP 目前仅支持 macOS 桌面版".into()) }
 }
+
+#[cfg(target_os = "ios")]
+pub fn authenticate_proxy(proxy: reqwest::Proxy) -> Result<reqwest::Proxy,String> {
+    ios::auth(proxy)
+}
+
+#[cfg(target_os = "ios")]
+pub async fn check_egress() -> Value { ios::check_egress().await }

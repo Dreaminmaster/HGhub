@@ -31,3 +31,7 @@ docs/API.md
 
 # Agent instructions (local)
 AGENTS.md
+# Generated iOS embedded transport archive and header
+native/ios-warp/libhghubwarp.a
+native/ios-warp/libhghubwarp.h
+artifacts/HGhub_*_ios.ipa*
