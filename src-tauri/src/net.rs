@@ -603,7 +603,7 @@ fn local_dns_failure(error: &str) -> bool {
 
 /// 缓存按模式、主机和端口隔离；有效期内仅复用已经检查并固定地址的客户端。
 /// 到期后重新检查全部 DNS 答案，不使用旧连接绕过新的目标检查。
-async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
+pub(crate) async fn client_for(raw: &str) -> Result<(url::Url, Arc<reqwest::Client>), String> {
     let strict = network_policy::strict_security();
     let target = network_policy::parse_target_with_mode(raw, strict)?;
     let host = target.host_str().ok_or("目标缺少主机名")?;
@@ -817,7 +817,7 @@ pub async fn probe_content(origin: &str) -> Value {
 }
 
 // Export only bounded, classified response metadata; never raw headers or bodies.
-fn diagnostic_response(headers: &reqwest::header::HeaderMap, status: u16) -> Value {
+pub(crate) fn diagnostic_response(headers: &reqwest::header::HeaderMap, status: u16) -> Value {
     let content_type = headers.get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     let cf_error = headers.get("cf-error-type").and_then(|v| v.to_str().ok())
@@ -1040,6 +1040,8 @@ fn automatic_backup(origin: &str) -> Option<&'static str> {
 
 /// 仅网络或临时网关故障可触发备用，不把鉴权失败、业务错误或 TLS 证书拒绝当作“被屏蔽”。
 fn temporary_route_error(error: &str) -> bool {
+    #[cfg(target_os = "ios")]
+    if error.contains("接口已停用"){return false;}
     if let Some(status) = http_error_status(error) {
         return matches!(status, 408 | 502 | 503 | 504 | 520..=524);
     }
@@ -1068,6 +1070,9 @@ fn may_recover_with_backup(
     origin: &str, method: &str, path: &str, has_body: bool, has_token: bool, error: &str,
 ) -> bool {
     // 只读播放地址查询虽然使用 POST，但无副作用（项目原有重试策略已明确）。
+    #[cfg(target_os = "ios")]
+    let safe_read = method.eq_ignore_ascii_case("GET") && !has_body;
+    #[cfg(not(target_os = "ios"))]
     let safe_read = (method.eq_ignore_ascii_case("GET") && !has_body)
         || (method.eq_ignore_ascii_case("POST") && edge_operation(path) == "play");
     let incompatible_feed = edge_operation(path) == "feed"
@@ -1117,6 +1122,40 @@ pub async fn edge(
     }
 }
 
+/// iOS uses the presently advertised encrypted API route. No old-interface fallback.
+#[cfg(target_os = "ios")]
+async fn edge_once(
+    origin: &str, method: &str, path: &str, body: Option<Value>, token: Option<&str>,
+    business_call: bool, diagnostic: Option<&Mutex<Value>>,
+) -> Result<Value, String> {
+    let cur = normalize_base(origin).ok_or("业务请求必须使用安全 HTTPS 线路")?;
+    if !trusted_auth_origin(&cur){return Err("未确认此线路支持新版 API".into());}
+    let local=Mutex::new(Value::Null);
+    let meta=diagnostic.unwrap_or(&local);
+    let started=Instant::now();
+    let operation=edge_operation(path);
+    let result=crate::edge_current::call(&cur,method,path,body.as_ref(),token,meta).await;
+    let response=meta.lock().ok().map(|v|v.clone()).unwrap_or(Value::Null);
+    crate::playback_log::record("api.end",json!({
+        "operation":operation,"method":method,"line_host":url::Url::parse(&cur).ok().and_then(|v|v.host_str().map(str::to_owned)),
+        "status":response["status"],"gateway":response["gateway"],"response_kind":response["format"],
+        "elapsed_ms":started.elapsed().as_millis() as u64,
+        "error_kind":result.as_ref().err().map(|e|crate::playback_log::error_kind(e)),
+    }));
+    let value=result.map_err(|e|if business_call && matches!(http_error_status(&e),Some(401|403)){"401".into()}else{e})?;
+    if value.get("status").and_then(Value::as_i64)==Some(1) {
+        let data=value.get("data").cloned().unwrap_or(Value::Null);
+        if operation=="feed" && !valid_feed(&data){return Err("内容接口返回不兼容的首页数据格式".into());}
+        Ok(data)
+    } else if value.get("msg").and_then(Value::as_str)==Some("接口已停用"){
+        Err("接口已停用".into())
+    } else {
+        // Do not display arbitrary upstream error bodies. Preserve standard authentication semantics.
+        Err("业务接口返回失败".into())
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 /// 业务请求：单条线路走边缘信封。
 async fn edge_once(
     origin: &str,

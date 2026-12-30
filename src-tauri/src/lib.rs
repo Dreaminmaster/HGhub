@@ -1,4 +1,6 @@
 mod api;
+#[cfg(any(target_os = "ios", test))]
+mod edge_current;
 mod lines;
 mod logging;
 #[cfg(target_os = "macos")]
